@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 
@@ -99,8 +100,8 @@ final class NavigationMap {
   ///
   /// Throws an [ArgumentError] when [ground] does not hold [width] ×
   /// [depth] cells or a link has an end off the map. The objects,
-  /// constructions and links are kept as unmodifiable copies; [ground] is
-  /// kept as given and must not change.
+  /// constructions, links and craters are kept as unmodifiable copies;
+  /// [ground] is kept as given and must not change.
   new({
     required double cellSizeM,
     required int width,
@@ -119,17 +120,19 @@ final class NavigationMap {
          ground: ground,
          waterTerrains: waterTerrains,
          islands: islands,
-         objects: objects,
-         constructions: constructions,
-         links: links,
-         craters: craters,
-         craterDepths: _sampleCraters(craters, cellSizeM, width, depth),
+         baseObjects: Map.unmodifiable(objects),
+         baseConstructions: Map.unmodifiable(constructions),
+         changedObjects: const {},
+         changedConstructions: const {},
+         links: List.unmodifiable(links),
+         craters: List.unmodifiable(craters),
+         dug: _dig(null, craters, cellSizeM, width, depth),
        );
 
-  /// The authored [objects] and [constructions] as a base, with
-  /// [changedObjects] and [changedConstructions] on top: a change copies
-  /// only these (deferred from M3.6).
-
+  // The authored objects and constructions as a base, with the changed
+  // cells on top: a change copies only these (deferred from M3.6). What it
+  // is given is frozen already, and shared with the map it comes from: a
+  // change of the world costs what it changes, not the size of the map.
   new _({
     required this.cellSizeM,
     required this.width,
@@ -137,18 +140,14 @@ final class NavigationMap {
     required this.ground,
     required this.waterTerrains,
     required this.islands,
-    required Map<CellRef, Set<String>> objects,
-    required Map<CellRef, Set<String>> constructions,
-    required List<SurfaceLink> links,
+    required this._baseObjects,
+    required this._baseConstructions,
+    required this._changedObjects,
+    required this._changedConstructions,
+    required this.links,
     required this.craters,
-    required this._craterDepths,
-    Map<CellRef, Set<String>> changedObjects = const {},
-    Map<CellRef, Set<String>> changedConstructions = const {},
-  }) : _baseObjects = Map.unmodifiable(objects),
-       _baseConstructions = Map.unmodifiable(constructions),
-       _changedObjects = Map.unmodifiable(changedObjects),
-       _changedConstructions = Map.unmodifiable(changedConstructions),
-       links = List.unmodifiable(links) {
+    required this._dug,
+  }) : _blocksAcross = _blocks(width) {
     if (ground.length != width * depth) {
       throw ArgumentError.value(
         ground.length,
@@ -170,16 +169,32 @@ final class NavigationMap {
     Map<CellRef, Set<String>>? constructions,
     List<SurfaceLink>? links,
   }) => _copy(
-    objects: objects ?? this.objects,
-    constructions: constructions ?? this.constructions,
-    links: links ?? this.links,
+    baseObjects: objects == null ? null : Map.unmodifiable(objects),
+    changedObjects: objects == null ? null : const {},
+    baseConstructions: constructions == null
+        ? null
+        : Map.unmodifiable(constructions),
+    changedConstructions: constructions == null ? null : const {},
+    links: links == null ? null : List.unmodifiable(links),
   );
+
+  /// This map with the objects on each cell of [cells] replaced by the
+  /// names it gives: only the changed cells are copied, once for all of
+  /// them.
+  NavigationMap withObjects(Map<CellRef, Set<String>> cells) => cells.isEmpty
+      ? this
+      : _copy(
+          changedObjects: {
+            ..._changedObjects,
+            for (final MapEntry(:key, :value) in cells.entries)
+              key: Set.unmodifiable(value),
+          },
+        );
 
   /// This map with [names] as the objects on [cell]: only the changed
   /// cells are copied.
-  NavigationMap withObjectsAt(CellRef cell, Set<String> names) => _copy(
-    changedObjects: {..._changedObjects, cell: Set.unmodifiable(names)},
-  );
+  NavigationMap withObjectsAt(CellRef cell, Set<String> names) =>
+      withObjects({cell: names});
 
   /// This map with [names] as the constructions on [cell]: only the
   /// changed cells are copied.
@@ -191,13 +206,13 @@ final class NavigationMap {
   );
 
   NavigationMap _copy({
-    Map<CellRef, Set<String>>? objects,
-    Map<CellRef, Set<String>>? constructions,
+    Map<CellRef, Set<String>>? baseObjects,
+    Map<CellRef, Set<String>>? baseConstructions,
     Map<CellRef, Set<String>>? changedObjects,
     Map<CellRef, Set<String>>? changedConstructions,
     List<SurfaceLink>? links,
     List<Crater>? craters,
-    Map<(int, int), double>? craterDepths,
+    List<Float64List?>? dug,
   }) => NavigationMap._(
     cellSizeM: cellSizeM,
     width: width,
@@ -205,33 +220,70 @@ final class NavigationMap {
     ground: ground,
     waterTerrains: waterTerrains,
     islands: islands,
-    objects: objects ?? _baseObjects,
-    constructions: constructions ?? _baseConstructions,
-    changedObjects: objects != null
-        ? const {}
-        : changedObjects ?? _changedObjects,
-    changedConstructions: constructions != null
-        ? const {}
-        : changedConstructions ?? _changedConstructions,
+    baseObjects: baseObjects ?? _baseObjects,
+    baseConstructions: baseConstructions ?? _baseConstructions,
+    changedObjects: changedObjects ?? _changedObjects,
+    changedConstructions: changedConstructions ?? _changedConstructions,
     links: links ?? this.links,
     craters: craters ?? this.craters,
-    craterDepths: craterDepths ?? _craterDepths,
+    dug: dug ?? _dug,
   );
 
   /// This map with [crater] dug: only the cells it covers are sampled
   /// again.
-  NavigationMap withCrater(Crater crater) {
-    final depths = Map<(int, int), double>.of(_craterDepths);
-    for (final cell in crater.cells(cellSizeM, width, depth)) {
-      depths[cell] = math.max(
-        depths[cell] ?? 0,
-        crater.depthAt(cell.$1, cell.$2, cellSizeM),
-      );
-    }
+  NavigationMap withCrater(Crater crater) => withCraters([crater]);
+
+  /// This map with [craters] dug, in their order: only the cells they
+  /// cover are sampled again, once for all of them.
+  NavigationMap withCraters(Iterable<Crater> craters) {
+    final dug = craters.toList();
+    if (dug.isEmpty) return this;
     return _copy(
-      craters: List.unmodifiable([...craters, crater]),
-      craterDepths: Map.unmodifiable(depths),
+      craters: List.unmodifiable([...this.craters, ...dug]),
+      dug: _dig(_dug, dug, cellSizeM, width, depth),
     );
+  }
+
+  // How deep the craters make each ground cell, by blocks of
+  // [_blockSide] × [_blockSide] cells, row by row of blocks; null for a
+  // block no crater digs. A crater copies this table and the blocks it
+  // covers, not the depths of every crater dug before it.
+  static const int _blockShift = 4;
+  static const int _blockSide = 1 << _blockShift;
+  static const int _blockMask = _blockSide - 1;
+
+  static int _blocks(int cells) => (cells + _blockMask) >> _blockShift;
+
+  /// The table of blocks [dug] (an empty one when null) with [craters] dug
+  /// into a copy of it: only the blocks they cover are copied. Where
+  /// craters overlap, the deepest one counts (MAP-46).
+  static List<Float64List?> _dig(
+    List<Float64List?>? dug,
+    Iterable<Crater> craters,
+    double cellSizeM,
+    int width,
+    int depth,
+  ) {
+    final across = _blocks(width);
+    final table = dug == null
+        ? List<Float64List?>.filled(across * _blocks(depth), null)
+        : List<Float64List?>.of(dug, growable: false);
+    final copied = <int>{};
+    for (final crater in craters) {
+      for (final (x, y) in crater.cells(cellSizeM, width, depth)) {
+        final index = (y >> _blockShift) * across + (x >> _blockShift);
+        if (copied.add(index)) {
+          final block = table[index];
+          table[index] = block == null
+              ? Float64List(_blockSide * _blockSide)
+              : Float64List.fromList(block);
+        }
+        final block = table[index]!;
+        final cell = ((y & _blockMask) << _blockShift) | (x & _blockMask);
+        block[cell] = math.max(block[cell], crater.depthAt(x, y, cellSizeM));
+      }
+    }
+    return table;
   }
 
   /// The side of a cell, in metres (10 m in stack decision 5).
@@ -291,20 +343,24 @@ final class NavigationMap {
   /// MAP-06, MAP-07). The base heights in [ground] never change.
   final List<Crater> craters;
 
-  /// How deep the craters make each ground cell, by column and row.
-  final Map<(int, int), double> _craterDepths;
+  final List<Float64List?> _dug;
+  final int _blocksAcross;
 
   /// The cell [ref]; null when the map has no such cell.
   NavCell? cellAt(CellRef ref) {
     if (ref.surface != groundSurface) {
       return islands[ref.surface]?[(ref.x, ref.y)];
     }
-    if (ref.x < 0 || ref.y < 0 || ref.x >= width || ref.y >= depth) {
+    final x = ref.x;
+    final y = ref.y;
+    if (x < 0 || y < 0 || x >= width || y >= depth) {
       return null;
     }
-    final cell = ground[ref.y * width + ref.x];
-    final dug = _craterDepths[(ref.x, ref.y)];
-    return dug == null
+    final cell = ground[y * width + x];
+    final block = _dug[(y >> _blockShift) * _blocksAcross + (x >> _blockShift)];
+    if (block == null) return cell;
+    final dug = block[((y & _blockMask) << _blockShift) | (x & _blockMask)];
+    return dug == 0
         ? cell
         : NavCell(height: cell.height - dug, terrain: cell.terrain);
   }
@@ -431,23 +487,4 @@ final class Crater {
       }
     }
   }
-}
-
-/// Where craters overlap, the deepest one counts (MAP-46).
-Map<(int, int), double> _sampleCraters(
-  List<Crater> craters,
-  double cellSizeM,
-  int width,
-  int depth,
-) {
-  final depths = <(int, int), double>{};
-  for (final crater in craters) {
-    for (final cell in crater.cells(cellSizeM, width, depth)) {
-      depths[cell] = math.max(
-        depths[cell] ?? 0,
-        crater.depthAt(cell.$1, cell.$2, cellSizeM),
-      );
-    }
-  }
-  return Map.unmodifiable(depths);
 }

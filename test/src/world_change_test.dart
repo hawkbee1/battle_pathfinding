@@ -108,6 +108,59 @@ void main() {
 
       expect(live.map.objectsAt(const CellRef(1, 0)), {'wall'});
     });
+
+    test('withObjects changes several cells at once, on top of the authored '
+        'objects, and leaves the map it comes from as it was', () {
+      final map = _row('T g T');
+      final changed = map.withObjects({
+        const CellRef(0, 0): {},
+        const CellRef(1, 0): {'wall'},
+        const CellRef(2, 0): {'tree', 'wall'},
+      });
+
+      expect(changed.objects, {
+        const CellRef(1, 0): {'wall'},
+        const CellRef(2, 0): {'tree', 'wall'},
+      });
+      expect(
+        () => changed.objectsAt(const CellRef(1, 0)).add('tree'),
+        throwsUnsupportedError,
+      );
+      expect(map.objects, {
+        const CellRef(0, 0): {'tree'},
+        const CellRef(2, 0): {'tree'},
+      });
+      expect(map.withObjects(const {}), same(map));
+    });
+
+    test('copyWith keeps the changes of what it is not given, and drops '
+        'those of what it replaces', () {
+      final map = _row('T g g', extra: 'build road 2,0\n');
+      final changed = _live(map)
+        ..apply(const ObjectBuilt(CellRef(1, 0), 'wall'))
+        ..apply(const ConstructionDestroyed(CellRef(2, 0), 'road'));
+      const ladder = SurfaceLink(
+        kind: LinkKind.ladder,
+        from: CellRef(0, 0),
+        to: CellRef(1, 0),
+      );
+
+      final linked = changed.map.copyWith(links: [ladder]);
+      expect(linked.links, [ladder]);
+      expect(linked.objectsAt(const CellRef(1, 0)), {'wall'});
+      expect(linked.constructionsAt(const CellRef(2, 0)), isEmpty);
+
+      final paved = changed.map.copyWith(
+        constructions: {
+          const CellRef(0, 0): {'road'},
+        },
+      );
+      expect(paved.constructions, {
+        const CellRef(0, 0): {'road'},
+      });
+      expect(paved.objectsAt(const CellRef(1, 0)), {'wall'});
+      expect(paved.objectsAt(const CellRef(0, 0)), {'tree'});
+    });
   });
 
   group('craters', () {
@@ -168,6 +221,68 @@ void main() {
         );
       expect(live.map.cellAt(const CellRef(1, 0))?.height, -4);
       expect(live.map.craters, hasLength(2));
+    });
+
+    test('MAP-46 craters dug one at a time, in one batch or with the map '
+        'give every cell the bowl of the deepest crater, and a crater never '
+        'reaches the map it was dug from', () {
+      // 37 × 29 cells of 1 m: craters up to 12 m wide span several of the
+      // blocks the depths are kept in, the last ones on the edges cut short.
+      const width = 37;
+      const depth = 29;
+      final ground = [
+        for (var y = 0; y < depth; y++)
+          for (var x = 0; x < width; x++)
+            NavCell(height: ((x + y) % 5).toDouble(), terrain: 'grass'),
+      ];
+      NavigationMap built([List<Crater> craters = const []]) => NavigationMap(
+        cellSizeM: 1,
+        width: width,
+        depth: depth,
+        ground: ground,
+        waterTerrains: const {},
+        craters: craters,
+      );
+      void expectDug(NavigationMap map, List<Crater> craters, String reason) {
+        for (var y = 0; y < depth; y++) {
+          for (var x = 0; x < width; x++) {
+            final dug = craters.fold<double>(
+              0,
+              (deepest, crater) => math.max(deepest, crater.depthAt(x, y, 1)),
+            );
+            expect(
+              map.cellAt(CellRef(x, y))?.height,
+              ground[y * width + x].height - dug,
+              reason: '$reason, cell ($x, $y)',
+            );
+          }
+        }
+      }
+
+      for (var seed = 0; seed < 6; seed++) {
+        final random = math.Random(seed);
+        final craters = [
+          for (var i = 0; i < 8; i++)
+            Crater(
+              centreXM: random.nextDouble() * width,
+              centreYM: random.nextDouble() * depth,
+              radiusM: 1 + random.nextDouble() * 11,
+              depthM: random.nextDouble() * 6,
+            ),
+        ];
+        final steps = [built()];
+        for (final crater in craters) {
+          steps.add(steps.last.withCrater(crater));
+        }
+        for (var i = 0; i < steps.length; i++) {
+          expectDug(steps[i], craters.sublist(0, i), 'seed $seed, step $i');
+        }
+        expectDug(built().withCraters(craters), craters, 'seed $seed, batch');
+        expectDug(built(craters), craters, 'seed $seed, built');
+        expect(built(craters).craters, craters);
+      }
+      final map = built();
+      expect(map.withCraters(const []), same(map));
     });
 
     test('MAP-46 a crater digs the ground, never a floating island', () {
