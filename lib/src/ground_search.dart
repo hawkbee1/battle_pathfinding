@@ -400,8 +400,54 @@ final class GroundSearch {
     return best;
   }
 
+  /// The cheapest cost in AP from [from] to each ground cell, row by row
+  /// (`y × width + x`); infinity where this mover cannot go. One search
+  /// over the whole ground, for map tools that compare many cells, such as
+  /// placing relics at the same push cost from two HQs.
+  ///
+  /// Throws an [ArgumentError] when [from] is not on the ground.
+  Float64List costsFrom(CellRef from) {
+    _settle(_index(from), -1, null);
+    final spent = grid._spent!;
+    final stamps = grid._stamps!;
+    final stamp = grid._stamp;
+    final costs = Float64List(grid._cells);
+    for (var cell = 0; cell < grid._cells; cell++) {
+      costs[cell] = stamps[cell] == stamp ? spent[cell] : double.infinity;
+    }
+    return costs;
+  }
+
+  /// The ground's connected parts for this mover, by cell (`y × width +
+  /// x`): two cells share a label when steps it passes one way or the other
+  /// join them. A cell it cannot stand on is a part of its own.
+  Int32List get parts => (_labels ??= _label()).asUnmodifiableView();
+
   /// Dijkstra over the ground cells [allowed] keeps (all when null).
   FoundPath? _search(int start, int goal, bool Function(int cell)? allowed) {
+    if (!_settle(start, goal, allowed)) return null;
+    final width = map.width;
+    final previous = grid._previous!;
+    final cells = <CellRef>[];
+    for (var cell = goal; cell != -1; cell = previous[cell]) {
+      cells.add(CellRef(cell % width, cell ~/ width));
+    }
+    final check = Pathfinder(
+      map: map,
+      cost: cost,
+      rules: rules,
+    ).check(mover: mover, path: cells.reversed.toList()) as PathPasses;
+    return FoundPath(
+      cells: List.unmodifiable(cells.reversed),
+      samples: check.samples,
+      cost: check.cost,
+    );
+  }
+
+  /// Dijkstra from [start] over the ground cells [allowed] keeps (all when
+  /// null), until it settles [goal] (never for -1): whether it did. Leaves
+  /// the costs and steps in the grid's working arrays, for this run's stamp.
+  bool _settle(int start, int goal, bool Function(int cell)? allowed) {
     final spent = grid._spent ??= Float64List(grid._cells);
     final previous = grid._previous ??= Int32List(grid._cells);
     final stamps = grid._stamps ??= Int32List(grid._cells);
@@ -459,21 +505,7 @@ final class GroundSearch {
       }
     }
     lastSettled = settled;
-    if (!found) return null;
-    final cells = <CellRef>[];
-    for (var cell = goal; cell != -1; cell = previous[cell]) {
-      cells.add(CellRef(cell % width, cell ~/ width));
-    }
-    final check = Pathfinder(
-      map: map,
-      cost: cost,
-      rules: rules,
-    ).check(mover: mover, path: cells.reversed.toList()) as PathPasses;
-    return FoundPath(
-      cells: List.unmodifiable(cells.reversed),
-      samples: check.samples,
-      cost: check.cost,
-    );
+    return found;
   }
 
   /// The cheapest path over blocks of [blockSize] cells: each block costs

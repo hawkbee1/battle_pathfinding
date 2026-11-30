@@ -244,6 +244,66 @@ void main() {
     });
   });
 
+  group('costsFrom', () {
+    test('gives the exact search cost to every cell it reaches', () {
+      final map = syntheticMap(width: 40, depth: 60, seed: 3);
+      final search = _search(map, _wheeled);
+      const from = CellRef(5, 5);
+      final costs = search.costsFrom(from);
+      final random = math.Random(3);
+
+      expect(costs, hasLength(40 * 60));
+      expect(costs[5 * 40 + 5], 0);
+      for (var sample = 0; sample < 12; sample++) {
+        final to = CellRef(random.nextInt(40), random.nextInt(60));
+        final exact = search.exact(from, to);
+
+        expect(
+          costs[to.y * 40 + to.x],
+          exact == null ? double.infinity : closeTo(exact.cost, 1e-6),
+          reason: '$to',
+        );
+      }
+    });
+
+    test('is infinite across water a mover cannot cross', () {
+      final map = _flat(
+        12,
+        12,
+        (x, y) => y >= 5 && y <= 7 ? 'o' : 'g',
+        header: 'water lake\nlegend g grass\nlegend o lake',
+      );
+      final costs = _search(map, _foot).costsFrom(const CellRef(1, 1));
+
+      expect(costs[1 * 12 + 10], lessThan(double.infinity));
+      expect(costs[10 * 12 + 1], double.infinity);
+    });
+
+    test('rejects a cell off the ground', () {
+      final search = _search(syntheticMap(width: 8, depth: 8, seed: 1), _foot);
+
+      expect(() => search.costsFrom(const CellRef(8, 0)), throwsArgumentError);
+    });
+  });
+
+  group('parts', () {
+    test('labels the two sides of water a mover cannot cross apart', () {
+      final map = _flat(
+        12,
+        12,
+        (x, y) => y >= 5 && y <= 7 ? 'o' : 'g',
+        header: 'water lake\nlegend g grass\nlegend o lake',
+      );
+      final parts = _search(map, _foot).parts;
+
+      expect(parts, hasLength(144));
+      expect(parts[1 * 12 + 1], parts[2 * 12 + 10]);
+      expect(parts[1 * 12 + 1], isNot(parts[10 * 12 + 1]));
+      expect(parts[6 * 12 + 1], isNot(parts[6 * 12 + 2]));
+      expect(() => parts[0] = 9, throwsUnsupportedError);
+    });
+  });
+
   group('syntheticMap', () {
     test('is the same for the same seed, with roads, a river and bridges', () {
       final first = syntheticMap(width: 100, depth: 200, seed: 7);
